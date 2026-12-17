@@ -22,7 +22,7 @@ examples are `fixtures/capture/v1.jsonl`.
 | `method`, `url`, `status`, `ctype`, `ua` | Existing request method/URL, three-digit response status (`100…999`, including non-standard peer values), content type and observed User-Agent. User-Agent does not establish source application identity. |
 | `size` | Existing nonnegative size hint: Content-Length if usable, otherwise buffered raw length when available, otherwise zero; decoded-size omission reports decoded UTF-8 length. Not a measured streamed-body byte count. |
 | `streamed` | Whether the backend streamed this response, including backend size policy. |
-| `body_kept`, `body_reason` | Boolean plus `retained`, `media_type`, `streamed`, `unavailable`, `oversize`, `unbounded`, `oversize_decoded` or `undecodable`. |
+| `body_kept`, `body_reason` | Boolean plus `retained`, `media_type`, `streamed`, `unavailable`, `oversize`, `unbounded`, `oversize_decoded`, `undecodable` or `excluded`. |
 | `body` | Text only when retained, including an empty string for a captured empty body. Omitted otherwise. Decoding uses the existing backend `get_text(strict=False)` behavior, not byte-exact storage. Bodies over `max_body_bytes` are omitted before or after decode (`oversize` / `oversize_decoded`). Missing Content-Length alone does not force omission; large unknown lengths rely on backend `stream_large_bodies`. Serialized records that would exceed the journal reader limit omit bodies before append. |
 | `req_body_kept`, `req_body_reason` | Boolean plus `retained`, `streamed`, `unavailable`, `response_not_retained`, `oversize_decoded` or `undecodable`. Request bodies are considered when the response body is retained or the request URL matches the explicit request-body capture policy. |
 | `req_body` | Text only when retained; an omitted/streamed request is no longer represented by an empty-string placeholder. |
@@ -34,6 +34,43 @@ another addon caused it. A nonstreamed body unavailable from the backend uses
 `unavailable`. A retained empty body is distinct from an unavailable body. A
 decoded body that is not valid UTF-8 (the backend surrogate-escaped undecodable
 bytes) is not stored as text and uses `undecodable` rather than raising (#182).
+
+### Profile body exclusion (`excluded`)
+
+`capture.exclude_body_paths` in the profile (optional, up to 64 URL
+substrings, matched like `binary_paths` against the full request URL) names
+responses whose bodies are never retained. It is a retention allowlist like
+`binary_paths` and `request_body_paths`, so `tap capture reload` applies it
+live. A matching response that would otherwise be retained (as text, or as
+allowlisted base64) is streamed through unread; its record line is still
+written with `body_kept: false`, `body_reason: "excluded"`, `streamed: true`
+and the Content-Length size hint (zero when the response is chunked). Its
+request body follows the usual rule: dropped unless the request URL matches
+`request_body_paths`. A response already omitted for a more specific reason
+(`media_type`, `oversize`) keeps that reason. Because the body is streamed,
+other addons cannot read or rewrite it either; exclude API and telemetry
+endpoints, not pages that page scripts are injected into.
+
+The rule exists for bodies no consumer reads that dominate the journal: on
+2026-12-17 the live profile wrote ~140 MB/h, ~110 MB/h of it from two
+endpoints that return the same body over and over
+(`chatgpt.com/backend-api/codex/models`, ~900 KB × ~80/h, and
+`chatgpt.com/backend-api/ps/mcp`), plus telemetry posts. Before adding a
+pattern, check that no reader or service matches it; at the time of writing
+capture consumers read `/backend-api/conversation(s)`,
+`/backend-api/estuary/content`, Gemini `batchexecute`, Grok
+`GrokBotService/`, LinkedIn `/voyager/api`, X `/i/api/graphql/` and YouTube
+`/api/timedtext` and `/youtubei/v1/player`.
+
+Identical bodies are deliberately not deduplicated by content hash. Every
+consumer reads `body` inline: pack readers receive one record at a time on
+stdin, the `tap-core-rs service` loop forwards matching lines by substring,
+and replay re-reads archived segments. None could resolve a reference to an
+earlier record, and the referenced record may already have been pruned with
+its roll. After exclusion the remaining duplicate bodies on the live profile
+were ~3 MB/h, and most of that is `/backend-api/conversations`, which a
+consumer does read, so dedup would buy little for a contract change in every
+reader.
 
 No WS frame capture is introduced. An HTTP upgrade response is only an HTTP
 observation. Missing/failed exchanges without a response are not represented by

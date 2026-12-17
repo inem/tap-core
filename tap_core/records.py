@@ -55,7 +55,8 @@ def validate_record(record, allow_legacy=True):
         raise RecordError("Missing capture streamed flag")
     for flag, body, reason, allowed in (
         ("body_kept", "body", "body_reason",
-         {"retained", "media_type", "streamed", "unavailable", "oversize", "unbounded", "oversize_decoded", "undecodable"}),
+         {"retained", "media_type", "streamed", "unavailable", "oversize", "unbounded", "oversize_decoded",
+          "undecodable", "excluded"}),
         ("req_body_kept", "req_body", "req_body_reason",
          {"retained", "response_not_retained", "streamed", "unavailable", "oversize_decoded", "undecodable"}),
     ):
