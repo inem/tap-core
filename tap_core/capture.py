@@ -63,17 +63,6 @@ def request_body_retain_patterns(limits):
     return tuple((limits or {}).get("request_body_paths") or ())
 
 
-def exclude_body_patterns(limits):
-    """URL substrings whose response bodies are never retained (record stays).
-
-    From profile capture.exclude_body_paths. Meant for repeated or telemetry
-    bodies no consumer reads (for example an identical model catalog fetched
-    dozens of times an hour). The record line is still written, with
-    body_reason "excluded", so the exchange itself stays observable.
-    """
-    return tuple((limits or {}).get("exclude_body_paths") or ())
-
-
 # Flow metadata key through which another addon in the same mitmdump marks an
 # exchange whose body must not be retained (value "exclude"). Set it in a
 # responseheaders hook; it is read in response.
@@ -105,16 +94,14 @@ def capture_limits(value=None):
 
     `binary_paths` is optional (default empty): URL substrings whose binary
     (non-JSON/text) response bodies are retained as base64 (#171). Optional so
-    existing profiles keep validating unchanged. `exclude_body_paths` (default
-    empty) names URL substrings whose response bodies are not retained at all.
+    existing profiles keep validating unchanged.
     """
     if value is None:
-        return dict(DEFAULT_CAPTURE, binary_paths=(), request_body_paths=(), live_routes=(),
-                    exclude_body_paths=())
+        return dict(DEFAULT_CAPTURE, binary_paths=(), request_body_paths=(), live_routes=())
     if type(value) is not dict or value.get("version") != 1:
         raise ValueError("capture limits require version 1 object")
     required = set(DEFAULT_CAPTURE)
-    optional = {"binary_paths", "request_body_paths", "live_routes", "exclude_body_paths"}
+    optional = {"binary_paths", "request_body_paths", "live_routes"}
     if not required <= set(value) or not set(value) <= required | optional:
         raise ValueError("capture limits keys must be exactly: " + ", ".join(sorted(required))
                          + " (optional: " + ", ".join(sorted(optional)) + ")")
@@ -136,12 +123,6 @@ def capture_limits(value=None):
                    for p in request_body_paths):
         raise ValueError(
             "capture.request_body_paths must be a list of up to 64 non-empty URL substrings")
-    exclude_body_paths = value.get("exclude_body_paths", [])
-    if not isinstance(exclude_body_paths, (list, tuple)) or len(exclude_body_paths) > 64 \
-            or any(type(p) is not str or not p.strip() or len(p) > 512
-                   for p in exclude_body_paths):
-        raise ValueError(
-            "capture.exclude_body_paths must be a list of up to 64 non-empty URL substrings")
     if value["stream_large_bodies"] > 64 * 1024 * 1024:
         raise ValueError("capture.stream_large_bodies exceeds supported maximum (64 MiB)")
     if value["segment_bytes"] > 512 * 1024 * 1024:
@@ -159,8 +140,7 @@ def capture_limits(value=None):
     return dict(value,
                 live_routes=tuple(_live['validate_routes'](value.get('live_routes', []))),
                 binary_paths=tuple(p.strip() for p in binary_paths),
-                request_body_paths=tuple(p.strip() for p in request_body_paths),
-                exclude_body_paths=tuple(p.strip() for p in exclude_body_paths))
+                request_body_paths=tuple(p.strip() for p in request_body_paths))
 
 
 def limits_from_env():
@@ -177,7 +157,7 @@ def limits_from_env():
 # bodies are kept may change while the proxy runs. Size bounds, queue, segment
 # rolls, routing, ports and passthrough stay restart-only: they shape the
 # backend argv or the writer, and changing them in place has no single owner.
-RELOADABLE_KEYS = ("binary_paths", "request_body_paths", "exclude_body_paths")
+RELOADABLE_KEYS = ("binary_paths", "request_body_paths")
 POLICY_FILE = "capture-policy.json"
 POLICY_EVENTS = "capture-policy.jsonl"
 POLICY_VERSION = 1
@@ -730,11 +710,6 @@ class Capture:
         # so response() can retain the raw bytes as base64.
         binary = (not keep and reason == "media_type" and 0 <= size <= limits["max_body_bytes"]
                   and wants_binary(flow.request.url, binary_retain_patterns(limits)))
-        # Profile exclusion: a body that would otherwise be retained (as text or
-        # allowlisted base64) is streamed through unread. Other omission reasons
-        # (media type, oversize) keep their more specific reason.
-        if (keep or binary) and wants_binary(flow.request.url, exclude_body_patterns(limits)):
-            keep, binary, reason, force_stream = False, False, "excluded", True
         setattr(response, _BINARY, binary)
         setattr(response, _DECISION, {"keep": keep, "reason": reason,
                                       "force_stream": force_stream, "size": size})
@@ -758,8 +733,7 @@ class Capture:
         # Prefer the header-time capture decision when we ourselves forced streaming
         # (oversize/media_type); otherwise backend streaming would look like "streamed"
         # with size 0 and lose the known Content-Length / reason.
-        if prior and prior.get("force_stream") and prior["reason"] in (
-                "oversize", "media_type", "unbounded", "excluded"):
+        if prior and prior.get("force_stream") and prior["reason"] in ("oversize", "media_type", "unbounded"):
             keep, reason, size = False, prior["reason"], prior["size"]
         elif prior and size <= 0 < prior["size"]:
             size = prior["size"]

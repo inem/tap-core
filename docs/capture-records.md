@@ -35,39 +35,24 @@ another addon caused it. A nonstreamed body unavailable from the backend uses
 decoded body that is not valid UTF-8 (the backend surrogate-escaped undecodable
 bytes) is not stored as text and uses `undecodable` rather than raising (#182).
 
-### Profile body exclusion (`excluded`)
+### Body excluded by policy (`excluded`)
 
-`capture.exclude_body_paths` in the profile (optional, up to 64 URL
-substrings, matched like `binary_paths` against the full request URL) names
-responses whose bodies are never retained. It is a retention allowlist like
-`binary_paths` and `request_body_paths`, so `tap capture reload` applies it
-live. A matching response that would otherwise be retained (as text, or as
-allowlisted base64) is streamed through unread; its record line is still
-written with `body_kept: false`, `body_reason: "excluded"`, `streamed: true`
-and the Content-Length size hint (zero when the response is chunked). Its
-request body follows the usual rule: dropped unless the request URL matches
-`request_body_paths`. A response already omitted for a more specific reason
-(`media_type`, `oversize`) keeps that reason. Because the body is streamed,
-other addons cannot read or rewrite it either; exclude API and telemetry
-endpoints, not pages that page scripts are injected into.
+Another addon in the same mitmdump decides per exchange that its body is not
+retained by setting `flow.metadata["tap.capture.body"] = "exclude"` in its
+`responseheaders` hook. Capture then writes the record line as usual with
+`body_kept: false` and `body_reason: "excluded"`, and no body. A response
+already omitted for a more specific reason (`media_type`, `oversize`) keeps that
+reason. The request body follows the usual rule: dropped unless the request
+URL matches `request_body_paths`.
 
-Another addon in the same mitmdump can make the same decision per exchange:
-setting `flow.metadata["tap.capture.body"] = "exclude"` in its
-`responseheaders` hook gives that exchange the same `excluded` record (line
-kept, body not). tap-traffic uses it for exchanges no pack subscribes to, so
-the journal keeps one line per observed exchange while bodies follow
-subscriptions.
-
-The rule exists for bodies no consumer reads that dominate the journal: on
-2026-12-17 the live profile wrote ~140 MB/h, ~110 MB/h of it from two
-endpoints that return the same body over and over
-(`chatgpt.com/backend-api/codex/models`, ~900 KB × ~80/h, and
-`chatgpt.com/backend-api/ps/mcp`), plus telemetry posts. Before adding a
-pattern, check that no reader or service matches it; at the time of writing
-capture consumers read `/backend-api/conversation(s)`,
-`/backend-api/estuary/content`, Gemini `batchexecute`, Grok
-`GrokBotService/`, LinkedIn `/voyager/api`, X `/i/api/graphql/` and YouTube
-`/api/timedtext` and `/youtubei/v1/player`.
+tap-traffic uses this for every exchange no enabled pack subscribes to, so the
+journal keeps one line per observed exchange (url, ts and status feed, for
+example, capture-silence baselines in active-chat-observer) while bodies follow
+subscriptions. On 2026-12-17 the live profile wrote ~140 MB/h, ~110 MB/h of it
+identical bodies of two endpoints no consumer reads; see
+`~/Code/tap-traffic/docs/subscription-protocol.md`. An earlier profile key
+`capture.exclude_body_paths` (4f29970) did the same by URL substring and was
+removed in favour of this single owner.
 
 Identical bodies are deliberately not deduplicated by content hash. Every
 consumer reads `body` inline: pack readers receive one record at a time on
