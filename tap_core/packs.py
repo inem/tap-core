@@ -7,6 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from .page_resources import ResourceError, validate_resource
+from .subscriptions import SubscriptionError, validate_rules
 
 
 PACK_API = 1
@@ -291,7 +292,17 @@ def validate_manifest(manifest, root, host_api=PACK_API):
     strings(access["capabilities"], "access.capabilities")
     capture = manifest.get("capture")
     if capture is not None:
-        fields(capture, ("request_body_paths",), label="capture")
+        fields(capture, (), ("request_body_paths", "subscribe"), label="capture")
+        require(bool(capture), "capture: declare request_body_paths or subscribe")
+    if capture is not None and "subscribe" in capture:
+        require("capture.read" in access["capabilities"],
+                "capture.subscribe requires capture.read")
+        require(bool(capture["subscribe"]), "capture.subscribe: at least one rule required")
+        try:
+            validate_rules(capture["subscribe"], origins=set(access["origins"]))
+        except SubscriptionError as error:
+            raise PackError(str(error)) from error
+    if capture is not None and "request_body_paths" in capture:
         strings(capture["request_body_paths"], "capture.request_body_paths")
         require(bool(capture["request_body_paths"]),
                 "capture.request_body_paths: at least one path required")

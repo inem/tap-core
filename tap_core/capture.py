@@ -21,6 +21,7 @@ import uuid
 import runpy
 MAX_RECORD_BYTES = runpy.run_path(str(Path(__file__).with_name("records.py")))["MAX_RECORD_BYTES"]
 _live = runpy.run_path(str(Path(__file__).with_name("live_capture.py")))
+_subscriptions = runpy.run_path(str(Path(__file__).with_name("subscriptions.py")))
 
 # Defaults match previously hardcoded writer/backend bounds.
 # Distinct owners: backend stream cutoff ≠ retained body ≠ queue ≠ disk rolls.
@@ -97,11 +98,12 @@ def capture_limits(value=None):
     existing profiles keep validating unchanged.
     """
     if value is None:
-        return dict(DEFAULT_CAPTURE, binary_paths=(), request_body_paths=(), live_routes=())
+        return dict(DEFAULT_CAPTURE, binary_paths=(), request_body_paths=(), live_routes=(),
+                    subscribe=())
     if type(value) is not dict or value.get("version") != 1:
         raise ValueError("capture limits require version 1 object")
     required = set(DEFAULT_CAPTURE)
-    optional = {"binary_paths", "request_body_paths", "live_routes"}
+    optional = {"binary_paths", "request_body_paths", "live_routes", "subscribe"}
     if not required <= set(value) or not set(value) <= required | optional:
         raise ValueError("capture limits keys must be exactly: " + ", ".join(sorted(required))
                          + " (optional: " + ", ".join(sorted(optional)) + ")")
@@ -138,6 +140,10 @@ def capture_limits(value=None):
     if 2 * value["max_body_bytes"] + 1024 * 1024 > MAX_RECORD_BYTES:
         raise ValueError("capture.max_body_bytes cannot fit request+response under journal record limit")
     return dict(value,
+                # Declared here, decided elsewhere: the retention addon reads the
+                # projected state file; capture itself only honors BODY_POLICY_KEY.
+                subscribe=tuple(_subscriptions['validate_rules'](
+                    value.get('subscribe', []), consumer=True)),
                 live_routes=tuple(_live['validate_routes'](value.get('live_routes', []))),
                 binary_paths=tuple(p.strip() for p in binary_paths),
                 request_body_paths=tuple(p.strip() for p in request_body_paths))

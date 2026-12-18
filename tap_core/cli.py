@@ -239,6 +239,8 @@ def status(profile, adapter):
                                  {"available": None, "healthy": None, "current_process": None})}
     result['bridge'] = observe('bridge', lambda: bridge_status(profile, adapter),
                                {'configured': profile.bridge is not None, 'healthy': None})
+    from .pack_store import PackStore
+    result['subscriptions'] = observe('subscriptions', PackStore(profile.root).subscriptions)
     from .components import status as component_status
     result['components'] = observe('components', lambda: component_status(profile, adapter),
                                    {'configured': profile.components is not None, 'healthy': None})
@@ -712,6 +714,10 @@ def main(argv=None):
                         raise TapError("Status width must be a positive integer")
                     color = args.color == "always" or (args.color == "auto" and sys.stdout.isatty())
                     print(terminal_status(semantic, args.width, color))
+                    if "subscriptions" in result:
+                        from .status_view import subscription_lines
+                        for line in subscription_lines(result["subscriptions"]):
+                            print(line)
             return 0
         if args.command == "doctor":
             result = doctor(profile, adapter)

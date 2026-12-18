@@ -168,7 +168,15 @@ Optional: `binary_paths` — up to 64 URL substrings whose binary (non-JSON/text
 response bodies are retained as base64 (`body_encoding: "base64"`, #171). The core
 ships no vendor defaults. A profile supplies the paths via
 `capture.binary_paths` in `profile.json`; `TAP_CAPTURE_BINARY_PATHS` is a
-debugging override. Packs cannot currently declare binary response paths.
+debugging override. A pack declares binary response paths with
+`capture.subscribe` rules whose `encoding` is `base64`. Such a body is buffered
+whole, so never subscribe an endless stream this way.
+Optional: `subscribe` — body subscriptions of consumers that are not packs, in the
+pack rule syntax plus a required `consumer` name. Core writes the union of profile
+and enabled-pack rules to `state/capture-subscriptions.json` on every pack change,
+`tap on` and `tap capture reload`. Capture does not read it: a retention addon does,
+and marks excluded exchanges through `tap.capture.body`. Each pack entry carries its
+selected version; a missing file or a version mismatch means whole-host retention.
 Optional: `request_body_paths` — up to 64 URL substrings whose UTF-8 request
 bodies are retained even when the response is not retained, including streamed
 SSE responses. A profile may supply complete URL substrings. A pack may instead

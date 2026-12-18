@@ -308,7 +308,9 @@ class MacOS:
         from .capture import capture_limits, mitm_size
         limits = capture_limits(profile.capture)
         from .pack_store import PackStore
-        limits = PackStore(profile.root).effective_capture(limits)
+        store = PackStore(profile.root)
+        limits = store.effective_capture(limits)
+        store.publish_subscriptions()
         args = [profile.backend, *select_routing(profile, self).backend_args(),
                 "--set", "confdir=" + str(profile.root / "certificates"),
                 "--set", f"stream_large_bodies={mitm_size(limits['stream_large_bodies'])}",
