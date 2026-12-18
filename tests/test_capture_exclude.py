@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from tap_core.capture import (Capture, PolicyWatcher, POLICY_FILE, RELOADABLE_KEYS,
+from tap_core.capture import (BODY_POLICY_KEY, Capture, PolicyWatcher, POLICY_FILE, RELOADABLE_KEYS,
                               apply_policy_document, capture_limits, exclude_body_patterns,
                               policy_document)
 from tap_core.records import RecordError, decode_record, validate_record
@@ -30,7 +30,7 @@ def _flow(url, ctype, raw, method="GET", request_text='{"q": 1}', content_length
         get_content=lambda strict=True: raw, get_text=get_text)
     request = SimpleNamespace(method=method, url=url, headers={"user-agent": "ua"},
                               stream=False, get_text=lambda **kw: request_text)
-    return SimpleNamespace(request=request, response=response)
+    return SimpleNamespace(request=request, response=response, metadata={})
 
 
 def _limits(**overrides):
@@ -116,6 +116,68 @@ class ExcludeBodyTests(unittest.TestCase):
         self.assertEqual(record["body_reason"], "excluded")
         self.assertGreaterEqual(record["size"], 0)
         validate_record(record, allow_legacy=False)
+
+
+class BodyPolicyFlagTests(unittest.TestCase):
+    """Another addon marks the flow after capture's responseheaders already ran."""
+
+    def run_flagged(self, flow, stream_after_headers=False, limits=None):
+        records = []
+        capture = Capture(SimpleNamespace(submit=records.append), limits=limits or capture_limits())
+        capture.responseheaders(flow)
+        flow.metadata[BODY_POLICY_KEY] = "exclude"
+        if stream_after_headers:
+            flow.response.stream = True
+            flow.response.raw_content = None
+        capture.response(flow)
+        self.assertEqual(len(records), 1)
+        validate_record(records[0], allow_legacy=False)
+        return records[0]
+
+    def test_buffered_html_keeps_line_drops_body(self):
+        page = b"<html><body>checkout</body></html>"
+        flow = _flow("https://checkout.example/c/pay", "text/html; charset=utf-8", page)
+        flow.response.get_text = lambda **kw: page.decode()
+        record = self.run_flagged(flow)
+        self.assertEqual(record["body_reason"], "excluded")
+        self.assertFalse(record["body_kept"])
+        self.assertNotIn("body", record)
+        self.assertNotIn("req_body", record)
+        self.assertEqual(record["url"], "https://checkout.example/c/pay")
+        self.assertEqual(record["size"], len(page))
+
+    def test_json_streamed_by_the_other_addon_is_excluded_not_streamed(self):
+        record = self.run_flagged(_flow(MODELS, "application/json", BODY), stream_after_headers=True)
+        self.assertEqual(record["body_reason"], "excluded")
+        self.assertTrue(record["streamed"])
+
+    def test_specific_reason_wins(self):
+        record = self.run_flagged(_flow("https://x.example/a.png", "image/png", b"\x89PNG"))
+        self.assertEqual(record["body_reason"], "media_type")
+
+    def test_flag_overrides_binary_allowlist(self):
+        flow = _flow(PROTO, "application/proto", b"\x08\x01", method="POST")
+        record = self.run_flagged(flow, limits=_limits(binary_paths=[PROTO]))
+        self.assertEqual(record["body_reason"], "excluded")
+        self.assertNotIn("body_encoding", record)
+
+    def test_other_metadata_values_are_ignored(self):
+        records = []
+        capture = Capture(SimpleNamespace(submit=records.append), limits=capture_limits())
+        flow = _flow(CONVERSATION, "application/json", BODY)
+        capture.responseheaders(flow)
+        flow.metadata[BODY_POLICY_KEY] = "keep"
+        capture.response(flow)
+        self.assertEqual(records[0]["body_reason"], "retained")
+
+    def test_flow_without_metadata_attribute(self):
+        records = []
+        capture = Capture(SimpleNamespace(submit=records.append), limits=capture_limits())
+        flow = _flow(CONVERSATION, "application/json", BODY)
+        del flow.metadata
+        capture.responseheaders(flow)
+        capture.response(flow)
+        self.assertEqual(records[0]["body_reason"], "retained")
 
 
 class ExcludeValidationTests(unittest.TestCase):

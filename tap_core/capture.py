@@ -74,6 +74,17 @@ def exclude_body_patterns(limits):
     return tuple((limits or {}).get("exclude_body_paths") or ())
 
 
+# Flow metadata key through which another addon in the same mitmdump marks an
+# exchange whose body must not be retained (value "exclude"). Set it in a
+# responseheaders hook; it is read in response.
+BODY_POLICY_KEY = "tap.capture.body"
+
+
+def body_excluded(flow):
+    metadata = getattr(flow, "metadata", None)
+    return isinstance(metadata, dict) and metadata.get(BODY_POLICY_KEY) == "exclude"
+
+
 def wants_binary(url, patterns):
     return any(pattern in url for pattern in patterns)
 
@@ -753,6 +764,15 @@ class Capture:
         elif prior and size <= 0 < prior["size"]:
             size = prior["size"]
         binary = getattr(response, _BINARY, False)
+        # Another addon (tap-traffic radar: nobody subscribes to this exchange)
+        # may decide, by response-header time, that this body is not retained.
+        # The record line is still written: its url/ts/status are observations
+        # in their own right (e.g. capture-silence baselines). More specific
+        # omission reasons (media type, oversize) keep their reason; a
+        # body-eligible response the other addon streamed reports "excluded".
+        if body_excluded(flow) and (reason in ("retained", "streamed")
+                                    or (binary and reason == "media_type")):
+            keep, binary, reason = False, False, "excluded"
         if streamed and reason == "retained":
             keep, reason = False, "streamed"
         body = None

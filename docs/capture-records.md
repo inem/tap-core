@@ -51,6 +51,13 @@ request body follows the usual rule: dropped unless the request URL matches
 other addons cannot read or rewrite it either; exclude API and telemetry
 endpoints, not pages that page scripts are injected into.
 
+Another addon in the same mitmdump can make the same decision per exchange:
+setting `flow.metadata["tap.capture.body"] = "exclude"` in its
+`responseheaders` hook gives that exchange the same `excluded` record (line
+kept, body not). tap-traffic uses it for exchanges no pack subscribes to, so
+the journal keeps one line per observed exchange while bodies follow
+subscriptions.
+
 The rule exists for bodies no consumer reads that dominate the journal: on
 2026-12-17 the live profile wrote ~140 MB/h, ~110 MB/h of it from two
 endpoints that return the same body over and over
