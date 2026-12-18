@@ -136,3 +136,16 @@ It does not establish browser proxy discovery, trusted HTTPS, clean-Mac delivery
 or managed-component switching coverage. Disabled endpoint preferences may stay
 cached; the check verifies effective routing and bypass restoration. The report
 contains no captured traffic or the owner's network-service/bypass configuration.
+
+## Browser loopback routing (2026-10-28)
+
+System routing prepends `<-loopback>` to the declared passthrough entries.
+Chromium consumes this system proxy bypass subtraction rule to disable its
+implicit localhost/loopback bypass; without it, local navigation never reaches
+TAP even when localhost is absent from the system exception list. The marker
+is routing policy, not a passthrough host and not a mitmproxy ignore-hosts rule.
+Declared passthrough entries follow the marker and keep their precedence.
+Repeating `on` reconciles an older passthrough-only active list; the original
+recovery snapshot stays unchanged and `off` restores its exact bypass lists.
+No browser restart or separate listener is required for Chromium system-proxy
+clients. Other browser engines may interpret system exceptions differently.

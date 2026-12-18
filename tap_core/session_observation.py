@@ -1,5 +1,7 @@
 """Private, explicitly granted request-header observation; never journal records."""
 import os
+import json
+import uuid
 from pathlib import Path
 import queue
 import sys
@@ -33,7 +35,7 @@ def _candidates(store, registry, origin, path, only_pack=None):
     return candidates
 
 
-def consume(root, origin, path, headers, only_pack=None):
+def consume(root, origin, path, headers, only_pack=None, observation=None):
     """Publish one observation after a short final authorization check.
 
     Integrity verification stays outside the mutation lock. The selected version
@@ -46,7 +48,7 @@ def consume(root, origin, path, headers, only_pack=None):
     if not candidates:
         return
 
-    with profile_lock(root):
+    with profile_lock(root, wait_seconds=5):
         current = store.load()
         for pack_id, version, names in candidates:
             record = current['packs'].get(pack_id)
@@ -57,6 +59,28 @@ def consume(root, origin, path, headers, only_pack=None):
                 continue
             directory = _private_runtime_directory(store, Path(root) / 'state/packs' / pack_id / 'auth')
             host = urlsplit(origin).hostname
+            # Publish the exact last request, including absence. Never build this
+            # tuple from the legacy files: they may contain different requests.
+            bundle = {'schema': 'tap.session-headers/v1',
+                      'observation_id': (observation or {}).get('id') or str(uuid.uuid4()),
+                      'observed_at': (observation or {}).get('at', time.time()),
+                      'origin': origin, 'path': path,
+                      'headers': {name: headers.get(name) or None for name in names}}
+            destination = directory / (host + '.session.json')
+            if destination.is_symlink():
+                raise TapError('Unsafe session observation destination')
+            fd, temporary = tempfile.mkstemp(dir=directory)
+            try:
+                with os.fdopen(fd, 'w') as stream:
+                    json.dump(bundle, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, destination)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+            # Compatibility files retain their previous behavior. New consumers
+            # must use the bundle and fail explicitly if it is incomplete.
             for name in names:
                 value = headers.get(name)
                 if not value:
@@ -103,6 +127,7 @@ class SessionObservation:
         if not targets:
             return
         headers = {name: request.headers.get(name, '') for name in HEADERS}
+        observation = {'id': str(uuid.uuid4()), 'at': time.time()}
         # At most 64 KiB per coalesced observation, with no disk work on the hook.
         if sum(len(value.encode()) for value in headers.values()) > 65536:
             return
@@ -110,9 +135,9 @@ class SessionObservation:
             key = (pack_id, origin)
             with self.latest_lock:
                 if key in self.latest:
-                    self.latest[key] = (origin, path, headers, pack_id)
+                    self.latest[key] = (origin, path, headers, pack_id, observation)
                     continue
-                self.latest[key] = (origin, path, headers, pack_id)
+                self.latest[key] = (origin, path, headers, pack_id, observation)
                 try:
                     self.pending.put_nowait(key)
                 except queue.Full:

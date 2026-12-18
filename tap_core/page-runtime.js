@@ -1,7 +1,8 @@
 // Generic page requests; volatile connection epochs, no action/outbox replay.
 (() => {
   'use strict';
-  if (window.top !== window || window.TapBridge) return;
+  const localFrame = location.hostname === '127.0.0.1' || location.hostname.endsWith('.tap');
+  if ((window.top !== window && !localFrame) || window.TapBridge) return;
   const bootstrap = document.currentScript;
   const token = bootstrap.dataset.tapToken;
   const websocketEnabled = bootstrap.dataset.tapWs !== 'false';
@@ -158,8 +159,11 @@
         loggedPlan = appliedPlan;
         log('packs: ' + (appliedPacks.map(pack => pack.id).join(', ') || 'none'));
       }
-      schedulePlan();
-    } catch { planState = 'unavailable'; schedulePlan(5000); }
+      if (!ready() && !document.hidden) {
+        if (state === 'unavailable' && !paused && !closed) { attempt = 0; connect(); }
+        schedulePlan();
+      }
+    } catch { planState = 'unavailable'; if (!document.hidden) schedulePlan(5000); }
     finally { checkingPlan = false; }
   }
   function connect() {
@@ -176,7 +180,7 @@
       let value;
       try { value = JSON.parse(event.data); } catch { current.close(); return; }
       if (value.version !== version || socket !== current) { current.close(); return; }
-      if (value.kind === 'Welcome' && value.page === page) { session = value.session; attempt = 0; state = 'ready'; updateIndicator(); log('connected · ' + appliedMode + ' · ' + location.origin); checkPlan(); return; }
+      if (value.kind === 'Welcome' && value.page === page) { session = value.session; attempt = 0; state = 'ready'; clearTimeout(planTimer); updateIndicator(); log('connected · ' + appliedMode + ' · ' + location.origin); checkPlan(); return; }
       if (value.session !== session) return;
       if (value.kind === 'PlanChanged') { checkPlan(); return; }
       if (value.kind === 'Command' && typeof value.id === 'string' && typeof value.operation === 'string') {
@@ -193,7 +197,7 @@
       for (const task of pending.values()) { clearTimeout(task.timer); task.reject(error('disconnected')); }
       pending.clear();
       socket = null;
-      if (!closed && !paused && attempt < 8) { if (attempt === 0) warn('disconnected · retrying'); state = 'retrying'; updateIndicator(); timer = setTimeout(connect, Math.min(5000, 200 * 2 ** attempt++)); }
+      if (!closed && !paused) { if (attempt === 0) warn('disconnected · retrying'); state = 'retrying'; updateIndicator(); timer = setTimeout(connect, Math.min(5000, 200 * 2 ** Math.min(attempt++, 5))); }
       else { state = paused ? 'paused' : closed ? 'suspended' : 'unavailable'; updateIndicator(); if (state === 'unavailable') warn('disconnected · giving up'); }
     };
   }
@@ -258,17 +262,26 @@
       host.setAttribute('data-tap-core-indicator', '');
       host.style.cssText = 'position:fixed!important;left:0!important;bottom:0!important;z-index:2147483645!important;font:13px/1.45 system-ui,-apple-system,sans-serif!important;color:#eef1f3!important;color-scheme:dark!important;';
       const root = host.attachShadow({mode:'open'});
-      root.innerHTML = `<style>
+      const cssText = `
         *{box-sizing:border-box}button{font:inherit;color:inherit;cursor:pointer}
         .lamp{border:0;background:transparent;width:20px;height:20px;padding:6px;display:flex;align-items:center;justify-content:center;pointer-events:auto}
         .dot,.status-dot{width:6px;height:6px;border-radius:50%;border:1px solid #9aa4ae;flex:none}.lamp .dot{width:8px;height:8px}.active{background:#77d8ac;border-color:#77d8ac}.lamp .active{box-shadow:0 0 6px #77d8acaa}.development,.transport{background:#5aa9ff;border-color:#5aa9ff}.lamp .development{box-shadow:0 0 6px #5aa9ffaa}.warning{background:#e5b567;border-color:#e5b567}.lamp .warning{box-shadow:0 0 6px #e5b567aa}
         section{position:absolute;bottom:24px;left:8px;width:min(320px,calc(100vw - 24px));max-height:65vh;overflow:auto;border:1px solid #505a65;border-radius:14px;background:#20262d;box-shadow:0 8px 32px #0005;padding:16px}
-        [hidden]{display:none}header{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:10px;align-items:center;margin-bottom:7px}header>strong{font-size:14px}header>button{border:0;background:none;font-size:20px;padding:3px 4px}.hostname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#adb6bf}
+        [hidden]{display:none!important}header{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:10px;align-items:center;margin-bottom:7px}header>strong{font-size:14px}header>button{border:0;background:none;font-size:20px;padding:3px 4px}.hostname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#adb6bf}
         .status{display:flex;gap:6px;align-items:center;font-size:12px;color:#cbd2d8}
         h2{font-size:11px;line-height:1.3;text-transform:uppercase;letter-spacing:.08em;color:#8f9aa5;margin:17px 0 5px}
         ul{list-style:none;padding:0;margin:0}.pack{padding:0;border-top:1px solid #ffffff14}.pack-row,.feature-row{display:flex;justify-content:space-between;gap:12px}.pack-row{padding:9px 0}.pack-row span:last-child,.feature-row span:last-child{color:#adb6bf;text-align:right}.pack-features{margin:0 0 7px 9px;padding-left:10px;border-left:1px solid #ffffff18}.feature-item{padding:5px 0}.feature-row{font-size:12px}.feature-row span:first-child{color:#cbd2d8}
         button:focus-visible{outline:2px solid #77d8ac;outline-offset:3px}
-      </style>
+      `;
+      let styleTag = '';
+      try {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(cssText);
+        root.adoptedStyleSheets = [sheet];
+      } catch {
+        styleTag = `<style>${cssText}</style>`;
+      }
+      root.innerHTML = `${styleTag}
       <section id="panel" role="region" aria-label="TAP page context" hidden>
         <header><strong>TAP</strong><small class="hostname"></small><div class="status"><span class="status-dot"></span><strong></strong></div><button type="button" class="close" aria-label="Close">×</button></header>
         <div class="packs"><h2>Packs</h2><ul></ul></div>
@@ -282,10 +295,20 @@
       indicatorStatusTitle = root.querySelector('.status strong');
       indicatorHostname = root.querySelector('.hostname');
       indicatorPacks = root.querySelector('.packs ul');
-      indicatorButton.onclick = () => setIndicatorOpen(indicatorPanel.hidden);
+      indicatorButton.onclick = () => {
+        if (websocketEnabled && (idlePaused || paused || !ready())) { idlePaused = false; paused = false; attempt = 0; connect(); }
+        setIndicatorOpen(indicatorPanel.hidden);
+      };
       root.querySelector('.close').onclick = () => { setIndicatorOpen(false); indicatorButton.focus?.(); };
       if (typeof MutationObserver === 'function') {
-        indicatorObserver = new MutationObserver(updateIndicator);
+        let lastHasInspector = hasPackInspector();
+        indicatorObserver = new MutationObserver(() => {
+          const currentInspector = hasPackInspector();
+          if (currentInspector !== lastHasInspector) {
+            lastHasInspector = currentInspector;
+            updateIndicator();
+          }
+        });
         indicatorObserver.observe(document.documentElement, {childList:true, subtree:true});
       }
       updateIndicator();
@@ -296,6 +319,7 @@
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function waitForReady(timeoutMs = 3000) {
     if (ready()) return true;
+    if (idlePaused) { idlePaused = false; }
     if (!websocketEnabled || closed || paused) return false;
     if (!socket || state === 'unavailable') { attempt = 0; stop(); connect(); }
     const deadline = performance.now() + timeoutMs;
@@ -307,7 +331,7 @@
       activity:{pending:pending.size + inbound.size, outbound:pending.size, inbound:inbound.size, sequence:activitySequence},
       plan: appliedPlan, plan_state: planState, mode: appliedMode, packs: appliedPacks,
       actions: !websocketEnabled ? [] : paused ? ['connect'] : state === 'unavailable' ? ['reconnect','disconnect'] : ['disconnect']}),
-    disconnect() { if (!websocketEnabled) return; paused = true; stop(); state = 'paused'; updateIndicator(); },
+    disconnect() { if (!websocketEnabled) return; paused = true; stop(); state = 'paused'; updateIndicator(); if (!document.hidden) schedulePlan(); },
     connect() { if (!websocketEnabled || closed) return; paused = false; attempt = 0; connect(); },
     reconnect() { if (!websocketEnabled || closed) return; paused = false; attempt = 0; stop(); connect(); },
     isReady: ready,
@@ -325,7 +349,7 @@
     },
     async request(handler, args, options = {}) {
       const timeoutMs = Number.isInteger(options.timeout_ms) && options.timeout_ms >= 1000 && options.timeout_ms <= 60000
-        ? options.timeout_ms : 6500;
+        ? options.timeout_ms : 30000;
       if (!ready() && !await waitForReady(Math.min(3000, timeoutMs))) throw error('not_connected');
       if (pending.size >= 4) throw error('busy');
       const id = crypto.randomUUID(), value = JSON.stringify({version, kind: 'Request', session, id, handler, args});
@@ -337,13 +361,53 @@
         socket.send(value);
       });
     },
+    fetch(url, options = {}) {
+      return this.request('tap.fetch', {url, ...options}, options);
+    },
+    reveal(path) {
+      return this.request('tap.reveal', {path});
+    },
+    copy(text) {
+      return this.request('tap.clipboard', {text});
+    },
   });
-  addEventListener('pagehide', () => { closed = true; clearTimeout(planTimer); indicatorObserver?.disconnect(); stop(); state = websocketEnabled ? (paused ? 'paused' : 'suspended') : 'disabled'; updateIndicator(); });
-  addEventListener('pageshow', event => { if (event.persisted) { closed = false; attempt = 0; schedulePlan(0); if (!paused) connect(); } });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && (!socket || socket.readyState >= 2)) { attempt = 0; connect(); } });
-  window.addEventListener('focus', () => { if (!socket || socket.readyState >= 2) { attempt = 0; connect(); } });
+  const IDLE_PAUSE_MS = 60000;
+  let idleTimer, idlePaused = false;
+  function wakeFromIdle() {
+    clearTimeout(idleTimer);
+    if (idlePaused) {
+      idlePaused = false;
+      if (!paused && !closed) { attempt = 0; connect(); }
+    }
+    if (!ready() && !closed) schedulePlan(0);
+    else if (!socket || socket.readyState >= 2) { if (!paused && !closed) { attempt = 0; connect(); } }
+  }
+  function scheduleIdlePause() {
+    clearTimeout(idleTimer);
+    clearTimeout(planTimer);
+    if (closed || paused || !websocketEnabled) return;
+    const seqAtHide = activitySequence;
+    idleTimer = setTimeout(() => {
+      if (document.hidden && activitySequence === seqAtHide && !pending.size && !inbound.size) {
+        idlePaused = true;
+        stop();
+        state = 'paused';
+        updateIndicator();
+      }
+    }, IDLE_PAUSE_MS);
+  }
+  addEventListener('pagehide', () => { closed = true; clearTimeout(planTimer); clearTimeout(idleTimer); indicatorObserver?.disconnect(); stop(); state = websocketEnabled ? (paused ? 'paused' : 'suspended') : 'disabled'; updateIndicator(); });
+  addEventListener('pageshow', event => { if (event.persisted) { closed = false; idlePaused = false; attempt = 0; schedulePlan(0); if (!paused) connect(); } });
+  document.addEventListener?.('visibilitychange', () => { if (!document.hidden) wakeFromIdle(); else scheduleIdlePause(); });
+  addEventListener('focus', () => { if (!document.hidden) wakeFromIdle(); });
   renderIndicator();
   log('page runtime ' + version + ' attached · ' + location.origin + (websocketEnabled ? '' : ' · bridge disabled'));
-  schedulePlan(0);
-  connect();
+  if (document.hidden) {
+    idlePaused = true;
+    state = websocketEnabled ? 'paused' : 'disabled';
+    updateIndicator();
+  } else {
+    schedulePlan(0);
+    connect();
+  }
 })();

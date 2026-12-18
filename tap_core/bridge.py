@@ -442,13 +442,124 @@ def order_page_resources(declarations, use_orders):
     return result
 
 
-def effective_configuration(root, base):
-    """Resolve installed page packs without importing the checkout as a package.
+def domain_folder_origins(name):
+    """Map a domain folder name in sites/ to canonical HTTP(S) origins."""
+    if name == '_all':
+        return [ALL_ORIGINS]
+    if not name or name.startswith(('_', '.')):
+        return []
+    if ':' in name:
+        host, _, _ = name.partition(':')
+        scheme = 'http' if host in ('127.0.0.1', 'localhost') else 'https'
+        try:
+            return [exact_origin(f'{scheme}://{name}')]
+        except ValueError:
+            return []
+    origins = []
+    try:
+        origins.append(exact_origin(f'https://{name}'))
+    except ValueError:
+        return []
+    if not name.startswith('www.') and name.count('.') == 1:
+        try:
+            origins.append(exact_origin(f'https://www.{name}'))
+        except ValueError:
+            pass
+    return origins
 
-    mitmproxy loads this file as a standalone addon. Keep this path stdlib-only
-    and re-check the installed snapshot before any page code is read.
-    """
+
+def clean_site_script_id(folder_name, stem):
+    raw = ('tap.' + stem) if folder_name == '_all' else f'{folder_name}.{stem}'
+    raw = re.sub(r'[^a-z0-9.-]+', '-', raw.lower()).strip('.-')
+    if not raw or not raw[0].isalpha():
+        raw = 'site.' + raw
+    raw = re.sub(r'[.-]{2,}', '.', raw)
+    return raw if RESOURCE_ID.fullmatch(raw) else 'site.script'
+
+
+def sites_configuration(sites_dir, base):
+    """Discover browser scripts (.js) and handler origins directly from domain folders in sites/."""
+    result = json.loads(json.dumps(base))
+    script_origins = [list(result['allow_origins']) for _ in result['page_scripts']]
+    by_path = {}
+    pack_entries = {}
+    any_site = False
+    for entry in sorted(sites_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        origins = domain_folder_origins(entry.name)
+        if not origins:
+            continue
+        has_files = False
+        for f in sorted(entry.iterdir(), key=lambda p: p.name):
+            if f.name.startswith(('.', '_')) or not f.is_file():
+                continue
+            if f.suffix in ('.js', '.py'):
+                has_files = True
+            if f.suffix == '.js':
+                real_path = str(f.resolve())
+                digest = hashlib.sha256(f.read_bytes()).hexdigest()
+                sort_key = (0 if entry.name == '_all' else 1, f.name, real_path)
+                rec = by_path.get(real_path)
+                if rec is None:
+                    rec = {'path': real_path, 'digest': digest, 'origins': set(), 'sort_key': sort_key}
+                    by_path[real_path] = rec
+                elif sort_key < rec['sort_key']:
+                    rec['sort_key'] = sort_key
+                rec['origins'].update(origins)
+                stem = re.sub(r'^\d+-', '', f.stem)
+                parent_name = f.resolve().parent.name
+                canonical_folder = entry.resolve().name if entry.is_symlink() else entry.name
+                pid = clean_site_script_id('_all' if parent_name in ('_all', '_shared') else canonical_folder, stem)
+                p_rec = pack_entries.setdefault(pid, {'id': pid, 'version': '1.0.0', 'origins': set(), 'features': [], 'tools': []})
+                p_rec['origins'].update(origins)
+        if has_files and entry.name != '_all':
+            any_site = True
+            for origin in origins:
+                exact_or_all_origin(origin)
+                if origin not in result['allow_origins']:
+                    result['allow_origins'].append(origin)
+        elif has_files:
+            any_site = True
+    if not any_site:
+        return base
+    ordered = sorted(by_path.values(), key=lambda r: r['sort_key'])
+    script_digests = []
+    allowed_exact = [o for o in result['allow_origins'] if o != ALL_ORIGINS]
+    for rec in ordered:
+        orgs = [ALL_ORIGINS] if ALL_ORIGINS in result['allow_origins'] and ALL_ORIGINS in rec['origins'] else (
+            sorted(set(allowed_exact) | (rec['origins'] - {ALL_ORIGINS})) if ALL_ORIGINS in rec['origins'] else sorted(rec['origins']))
+        if not orgs:
+            continue
+        result['page_scripts'].append(rec['path'])
+        script_origins.append(orgs)
+        script_digests.append(rec['digest'])
+    page_pack_origins = []
+    for pid in sorted(pack_entries):
+        item = pack_entries[pid]
+        orgs = [ALL_ORIGINS] if ALL_ORIGINS in result['allow_origins'] and ALL_ORIGINS in item['origins'] else (
+            sorted(set(allowed_exact) | (item['origins'] - {ALL_ORIGINS})) if ALL_ORIGINS in item['origins'] else sorted(item['origins']))
+        if not orgs:
+            continue
+        page_pack_origins.append({'id': item['id'], 'version': item['version'],
+                                  'origins': orgs, 'features': [], 'tools': []})
+    configuration(result, script_origins)
+    result['page_script_origins'] = script_origins
+    result['page_pack_origins'] = page_pack_origins
+    result['page_script_digests'] = script_digests
+    return result
+
+
+def effective_configuration(root, base):
+    """Resolve domain-organized sites/ directory (or fallback to pack-registry.json)."""
     root = Path(root).resolve()
+    sites_dir = root / 'sites'
+    if not sites_dir.is_dir():
+        fallback = Path('/Users/inem/Code/tap-sites')
+        if fallback.is_dir():
+            sites_dir = fallback
+    if sites_dir.is_dir():
+        return sites_configuration(sites_dir, base)
     try:
         registry = read_json(root / 'state/pack-registry.json')
     except FileNotFoundError:
@@ -835,6 +946,12 @@ class Bridge:
         port = '' if request.port == {'http': 80, 'https': 443}.get(request.scheme) else f':{request.port}'
         return request.scheme + '://' + request.host.lower() + port
 
+    def flow_origin(self, flow):
+        named = flow.metadata.get('tap_named_host')
+        if isinstance(named, dict) and isinstance(named.get('public_origin'), str):
+            return named['public_origin']
+        return self.origin(flow.request)
+
     def allowed(self, origin):
         try:
             return decision(self.config, origin)['allowed']
@@ -852,14 +969,19 @@ class Bridge:
             return
         self.refresh_plan()
         request = flow.request
-        origin = self.origin(request)
+        origin = self.flow_origin(flow)
         allowed = self.allowed(origin)
         path = urlsplit(request.path)
         if not path.path.startswith(PREFIX):
-            if allowed and request.headers.get('sec-fetch-dest', '') in ('', 'document', 'empty'):
+            dest = request.headers.get('sec-fetch-dest', '')
+            local_frame = dest == 'iframe' and (origin.startswith('http://127.0.0.1:') or origin.endswith('.tap'))
+            if allowed and (dest in ('', 'document', 'empty') or local_frame):
                 request.headers.pop('if-none-match', None)
                 request.headers.pop('if-modified-since', None)
             return
+        named = flow.metadata.get('tap_named_host')
+        if isinstance(named, dict) and request.headers.get('origin') == named.get('backend_origin'):
+            request.headers['origin'] = origin
         # Only the reserved route interprets these as local Hub authority.
         # Ordinary site traffic retains its own headers unchanged.
         for name in ('x-tap-probe-token', 'x-tap-probe-origin', 'x-tap-component-token'):
@@ -919,9 +1041,11 @@ class Bridge:
         self.refresh_plan()
         if 'text/html' not in response.headers.get('content-type', '').lower():
             return
-        if flow.request.headers.get('sec-fetch-dest', '') not in ('', 'document', 'empty'):
+        origin = self.flow_origin(flow)
+        dest = flow.request.headers.get('sec-fetch-dest', '')
+        local_frame = dest == 'iframe' and (origin.startswith('http://127.0.0.1:') or origin.endswith('.tap'))
+        if dest not in ('', 'document', 'empty') and not local_frame:
             return
-        origin = self.origin(flow.request)
         if not self.allowed(origin):
             return
         # Per-app injection gate: skip pages whose client identifies itself as an
@@ -964,7 +1088,7 @@ class Bridge:
         nonce_attr = ' nonce="' + nonce + '"' if nonce else ''
 
         # Document <base> must never redirect token-bearing bootstrap/assets.
-        asset_root = html.escape(self.origin(flow.request) + PREFIX, quote=True)
+        asset_root = html.escape(origin + PREFIX, quote=True)
         plan = self.page_plan(origin)
         websocket_enabled = self.ws_origins is None or origin_allowed(origin, self.ws_origins)
         scripts = [f'<script id="{MARKER}"{nonce_attr} data-tap-token="{self.token}" '
