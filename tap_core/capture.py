@@ -21,7 +21,6 @@ import uuid
 import runpy
 MAX_RECORD_BYTES = runpy.run_path(str(Path(__file__).with_name("records.py")))["MAX_RECORD_BYTES"]
 _live = runpy.run_path(str(Path(__file__).with_name("live_capture.py")))
-_subscriptions = runpy.run_path(str(Path(__file__).with_name("subscriptions.py")))
 
 # Defaults match previously hardcoded writer/backend bounds.
 # Distinct owners: backend stream cutoff ≠ retained body ≠ queue ≠ disk rolls.
@@ -64,15 +63,20 @@ def request_body_retain_patterns(limits):
     return tuple((limits or {}).get("request_body_paths") or ())
 
 
-# Flow metadata key through which another addon in the same mitmdump marks an
-# exchange whose body must not be retained (value "exclude"). Set it in a
-# responseheaders hook; it is read in response.
+# Flow metadata key through which another addon in the same mitmdump decides
+# about one exchange's body. "exclude" (set by its responseheaders hook, read in
+# response): do not retain it. "base64" (set by its request hook, read in
+# responseheaders): retain a binary body as raw bytes, like binary_paths.
 BODY_POLICY_KEY = "tap.capture.body"
 
 
-def body_excluded(flow):
+def body_policy(flow):
     metadata = getattr(flow, "metadata", None)
-    return isinstance(metadata, dict) and metadata.get(BODY_POLICY_KEY) == "exclude"
+    return metadata.get(BODY_POLICY_KEY) if isinstance(metadata, dict) else None
+
+
+def body_excluded(flow):
+    return body_policy(flow) == "exclude"
 
 
 def wants_binary(url, patterns):
@@ -98,12 +102,11 @@ def capture_limits(value=None):
     existing profiles keep validating unchanged.
     """
     if value is None:
-        return dict(DEFAULT_CAPTURE, binary_paths=(), request_body_paths=(), live_routes=(),
-                    subscribe=())
+        return dict(DEFAULT_CAPTURE, binary_paths=(), request_body_paths=(), live_routes=())
     if type(value) is not dict or value.get("version") != 1:
         raise ValueError("capture limits require version 1 object")
     required = set(DEFAULT_CAPTURE)
-    optional = {"binary_paths", "request_body_paths", "live_routes", "subscribe"}
+    optional = {"binary_paths", "request_body_paths", "live_routes"}
     if not required <= set(value) or not set(value) <= required | optional:
         raise ValueError("capture limits keys must be exactly: " + ", ".join(sorted(required))
                          + " (optional: " + ", ".join(sorted(optional)) + ")")
@@ -140,10 +143,6 @@ def capture_limits(value=None):
     if 2 * value["max_body_bytes"] + 1024 * 1024 > MAX_RECORD_BYTES:
         raise ValueError("capture.max_body_bytes cannot fit request+response under journal record limit")
     return dict(value,
-                # Declared here, decided elsewhere: the retention addon reads the
-                # projected state file; capture itself only honors BODY_POLICY_KEY.
-                subscribe=tuple(_subscriptions['validate_rules'](
-                    value.get('subscribe', []), consumer=True)),
                 live_routes=tuple(_live['validate_routes'](value.get('live_routes', []))),
                 binary_paths=tuple(p.strip() for p in binary_paths),
                 request_body_paths=tuple(p.strip() for p in request_body_paths))
@@ -715,7 +714,8 @@ class Capture:
         # Allowlisted binary bodies (#171): keep them bufferable (do not stream)
         # so response() can retain the raw bytes as base64.
         binary = (not keep and reason == "media_type" and 0 <= size <= limits["max_body_bytes"]
-                  and wants_binary(flow.request.url, binary_retain_patterns(limits)))
+                  and (body_policy(flow) == "base64"
+                       or wants_binary(flow.request.url, binary_retain_patterns(limits))))
         setattr(response, _BINARY, binary)
         setattr(response, _DECISION, {"keep": keep, "reason": reason,
                                       "force_stream": force_stream, "size": size})

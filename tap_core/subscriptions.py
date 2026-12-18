@@ -1,20 +1,15 @@
-"""Body subscriptions: which exchanges a capture consumer needs bodies for.
+"""Validation of the historical pack field `capture.subscribe`.
 
-Stdlib-only and import-free within tap_core: capture.py is loaded by mitmproxy
-by absolute path and reads this file the same way. A rule uses only what is
-known before the response body: origin, path prefix, method and query values.
+Installed packs carry it, so manifests with it stay valid; Core does nothing
+with it. Which bodies are kept is declared by their consumers, one file each,
+in state/tap-traffic/demand.d (tap-traffic docs/subscription-protocol.md).
 """
 import re
-from urllib.parse import parse_qs, urlsplit
 
 MAX_RULES = 64
-MAX_PROFILE_RULES = 64
 ENCODINGS = ("text", "base64")
-STATE_FILE = "capture-subscriptions.json"
-STATE_VERSION = 1
 _ORIGIN = re.compile(r"https?://[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[1-9][0-9]{0,4})?\Z")
 _METHOD = re.compile(r"[A-Z]{1,16}\Z")
-_CONSUMER = re.compile(r"[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*\Z")
 
 
 class SubscriptionError(ValueError):
@@ -32,15 +27,14 @@ def _names(value, label):
              f"{label} must be 1..16 distinct strings")
 
 
-def validate_rules(value, *, origins=None, consumer=False):
+def validate_rules(value, *, origins=None):
     """Validate and return normalized rules.
 
-    `origins`: exact origins a pack may subscribe to (None for the profile).
-    `consumer`: profile rules must name who reads the bodies.
+    `origins`: exact origins the pack may name.
     """
     _require(isinstance(value, (list, tuple)) and len(value) <= MAX_RULES,
              f"expected a list of at most {MAX_RULES} rules")
-    required = {"origin", "path"} | ({"consumer"} if consumer else set())
+    required = {"origin", "path"}
     result = []
     for rule in value:
         _require(type(rule) is dict, "a rule must be an object")
@@ -56,11 +50,6 @@ def validate_rules(value, *, origins=None, consumer=False):
                  and path.isprintable() and not set(path) & set("?#* "),
                  "path must be a literal URL path prefix")
         clean = {"origin": origin, "path": path}
-        if consumer:
-            _require(type(rule["consumer"]) is str and len(rule["consumer"]) <= 80
-                     and _CONSUMER.match(rule["consumer"]) is not None,
-                     "consumer must be a lowercase identifier")
-            clean["consumer"] = rule["consumer"]
         if "methods" in rule:
             _names(rule["methods"], "methods")
             _require(all(_METHOD.match(item) for item in rule["methods"]),
@@ -81,22 +70,3 @@ def validate_rules(value, *, origins=None, consumer=False):
         _require(clean not in result, "duplicate rule")
         result.append(clean)
     return result
-
-
-def rule_matches(rule, method, url):
-    """Does this exchange fall under the rule? `query`: every named parameter has a listed value."""
-    parts = urlsplit(url)
-    if f"{parts.scheme}://{parts.netloc}".lower() != rule["origin"] \
-            or not (parts.path or "/").startswith(rule["path"]):
-        return False
-    if "methods" in rule and (method or "").upper() not in rule["methods"]:
-        return False
-    if "query" in rule:
-        actual = parse_qs(parts.query)
-        return all(set(values) & set(actual.get(name, ())) for name, values in rule["query"].items())
-    return True
-
-
-def binary_patterns(rules):
-    """URL patterns capture.py must keep bufferable as raw bytes."""
-    return [rule["origin"] + rule["path"] for rule in rules if rule.get("encoding") == "base64"]

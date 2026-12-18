@@ -80,6 +80,18 @@ class BodyPolicyFlagTests(unittest.TestCase):
         self.assertEqual(record["body_reason"], "excluded")
         self.assertNotIn("body_encoding", record)
 
+    def test_base64_marked_before_the_response_keeps_raw_bytes(self):
+        records = []
+        capture = Capture(SimpleNamespace(submit=records.append), limits=capture_limits())
+        flow = _flow(PROTO, "application/proto", b"\x08\x01", method="POST")
+        flow.metadata[BODY_POLICY_KEY] = "base64"
+        capture.responseheaders(flow)
+        self.assertFalse(flow.response.stream)
+        capture.response(flow)
+        self.assertEqual((records[0]["body_reason"], records[0]["body_encoding"], records[0]["body"]),
+                         ("retained", "base64", "CAE="))
+        validate_record(records[0], allow_legacy=False)
+
     def test_other_metadata_values_are_ignored(self):
         records = []
         capture = Capture(SimpleNamespace(submit=records.append), limits=capture_limits())

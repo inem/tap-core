@@ -52,10 +52,7 @@ def reload(profile, adapter, *, wait_seconds=5.0, poll=0.1):
                           capture_limits, policy_document)
     from .pack_store import PackStore
     with profile_lock(profile.root, wait_seconds=5):
-        store = PackStore(profile.root)
-        desired = store.effective_capture(capture_limits(profile.capture))
-        # Profile subscriptions are read by the retention addon, not by capture.
-        store.publish_subscriptions()
+        desired = PackStore(profile.root).effective_capture(capture_limits(profile.capture))
         document = policy_document(desired)
         revision = document["revision"]
         result = {"version": RESULT_VERSION, "revision": revision,

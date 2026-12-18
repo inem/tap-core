@@ -378,18 +378,3 @@ def terminal_status(result, width=80, color=False, material=None):
     material = load_material() if material is None else material
     return render_terminal(project_status(result, material).document, width, color,
                            material["terminal_styles"])
-
-
-def subscription_lines(subscriptions):
-    """Body subscriptions for the terminal; undeclared readers are a warning."""
-    if not subscriptions:
-        return ["bodies        ? subscriptions unknown · inspection incomplete"]
-    counts = {}
-    for rule in subscriptions["rules"]:
-        counts[rule["consumer"]] = counts.get(rule["consumer"], 0) + 1
-    lines = [f"bodies        {len(subscriptions['rules'])} subscription rules"]
-    lines += [f"  {name}: {count} rule{'s' if count != 1 else ''}"
-              for name, count in sorted(counts.items())]
-    lines += [f"  ⚠ {name}: no capture.subscribe, whole hosts are kept"
-              for name in subscriptions["undeclared"]]
-    return lines

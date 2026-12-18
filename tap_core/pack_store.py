@@ -19,7 +19,6 @@ import tempfile
 from .bridge import is_regenerated_python_bytecode
 from .packs import (ID, VERSION, PackError, check_activation, load_manifest,
                     no_duplicate_keys, require, resolve_config)
-from .subscriptions import STATE_FILE, STATE_VERSION, binary_patterns, validate_rules
 
 
 REGISTRY_VERSION = 1
@@ -240,7 +239,6 @@ class PackStore:
             temporary.replace(self.registry_file)
         finally:
             temporary.unlink(missing_ok=True)
-        self.publish_subscriptions()
 
     def version_root(self, pack_id, version):
         return self._safe_profile_path(self.code / pack_id / "versions" / version)
@@ -593,7 +591,7 @@ class PackStore:
         return result
 
     def _effective_capture(self, registry, base):
-        """Project pack capture declarations over the profile's capture policy."""
+        """Project pack request-body declarations into the proxy startup policy."""
         from .capture import capture_limits
         result = capture_limits(base)
         paths = list(result["request_body_paths"])
@@ -609,65 +607,7 @@ class PackStore:
         require(len(paths) <= 64,
                 "enabled packs and profile declare more than 64 request-body paths")
         result["request_body_paths"] = tuple(paths)
-        # A base64 subscription replaces a hand-kept profile binary path.
-        binary = list(result["binary_paths"])
-        for pattern in binary_patterns(self._subscription_rules(registry, result)):
-            if pattern not in binary:
-                binary.append(pattern)
-        require(len(binary) <= 64,
-                "enabled packs and profile declare more than 64 binary body paths")
-        result["binary_paths"] = tuple(binary)
         return capture_limits(result)
-
-    def _subscription_rules(self, registry, limits):
-        """Union of profile consumers and enabled packs; every rule names its consumer."""
-        rules = [dict(rule) for rule in limits["subscribe"]]
-        for pack_id, _root, manifest, _record in self._enabled_packs(registry):
-            declared = (manifest.get("capture") or {}).get("subscribe", ())
-            rules.extend({"consumer": pack_id, **rule} for rule in
-                         validate_rules(declared, origins=set(manifest["access"]["origins"])))
-        return rules
-
-    def subscriptions(self):
-        """Who needs which bodies, and which reader packs have not said.
-
-        A reader that declared nothing keeps whole-host retention. The selected
-        version travels with each pack so a consumer of the state file can tell
-        a stale projection from a current one.
-        """
-        from .capture import capture_limits
-        registry = self.load()
-        packs = {}
-        for pack_id, _root, manifest, record in self._enabled_packs(registry):
-            declared = "subscribe" in (manifest.get("capture") or {})
-            if declared or "reader" in manifest["entrypoints"]:
-                packs[pack_id] = {"version": record["selected"], "declared": declared,
-                                  "origins": list(manifest["access"]["origins"])}
-        return {"version": STATE_VERSION, "packs": packs,
-                "undeclared": sorted(name for name, pack in packs.items() if not pack["declared"]),
-                "rules": self._subscription_rules(
-                    registry, capture_limits(self._profile_capture()))}
-
-    def publish_subscriptions(self):
-        """Write the projection for the retention addon; on failure leave none.
-
-        Absence (like a version mismatch) means whole-host retention, so a
-        failed projection never drops bodies and never fails a pack mutation.
-        """
-        target = self._safe_profile_path(self.registry_file.parent / STATE_FILE)
-        temporary = target.with_name(f".{STATE_FILE}.{os.getpid()}.tmp")
-        try:
-            document = self.subscriptions()
-            with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
-                           "w", encoding="utf-8") as handle:
-                json.dump(document, handle, indent=2, sort_keys=True)
-                handle.write("\n")
-            temporary.replace(target)
-        except (OSError, ValueError):
-            temporary.unlink(missing_ok=True)
-            target.unlink(missing_ok=True)
-            return False
-        return True
 
     def _refuse_live_component_change(self, before_registry, candidate):
         """Refuse before save when a running profile would change reader/handler bindings."""
@@ -731,7 +671,7 @@ class PackStore:
             applies = "next profile on"
         if "command" in roles and "page" in roles and not (roles & {"reader", "handler"}):
             applies = "immediately for new command invocations; " + PAGE_APPLIES
-        if "request_body_paths" in (manifest.get("capture") or {}):
+        if manifest.get("capture") is not None:
             applies = "next profile on; request-body capture policy is a proxy startup snapshot"
         return {"id": pack_id, "version": version, "enabled": True,
                 "code": str(root), "applies": applies}
@@ -784,7 +724,7 @@ class PackStore:
             applies = "next profile on"
         if "command" in roles and "page" in roles and not (roles & {"reader", "handler"}):
             applies = "immediately for new command invocations; " + PAGE_APPLIES
-        if "request_body_paths" in (manifest.get("capture") or {}):
+        if manifest.get("capture") is not None:
             applies = "next profile on; request-body capture policy is a proxy startup snapshot"
         return {"id": pack_id, "version": version, "enabled": True,
                 "code": str(root), "applies": applies}
